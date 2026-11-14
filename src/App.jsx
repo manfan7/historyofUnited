@@ -6,6 +6,8 @@ import Sidebar from "./components/Sidebar";
 import DragLayer from "./components/DragLayer";
 import Intro from "./components/Intro";
 import Celebration from "./components/Celebration";
+import Game from "./components/Game";
+import HallOfFame from "./components/HallOfFame";
 import stadium from "./assets/oldtrafford.jpg";
 
 const STORE_KEY = "mu-lineup-v1";
@@ -26,20 +28,74 @@ function remapTeam(team, fromSlots, toSlots) {
   return next;
 }
 
+/* восстановление сохранённого состояния — один раз, ленивым инициализатором,
+   чтобы эффект сохранения не перезаписал localStorage пустым состоянием на маунте */
+function loadSaved() {
+  const fallback = {
+    seasonId: seasons[seasons.length - 1].id,
+    formationId: "4-4-2",
+    team: {},
+    customPos: {},
+  };
+  try {
+    const saved = JSON.parse(localStorage.getItem(STORE_KEY) || "null");
+    if (!saved?.seasonId || !seasons.some((s) => s.id === saved.seasonId)) return fallback;
+    // один игрок не может быть на поле дважды — чистим дубликаты из старых сохранений
+    const seen = new Set();
+    const team = {};
+    for (const [slotId, p] of Object.entries(saved.team ?? {})) {
+      if (p?.id && !seen.has(p.id)) {
+        seen.add(p.id);
+        team[slotId] = p;
+      }
+    }
+    // ручные позиции схем
+    const customPos = {};
+    for (const [fid, ov] of Object.entries(saved.customPos ?? {})) {
+      const f = FORMATIONS[fid];
+      if (!f || typeof ov !== "object") continue;
+      const valid = Object.fromEntries(
+        f.slots
+          .filter((s) => Number.isFinite(ov[s.id]?.x) && Number.isFinite(ov[s.id]?.y))
+          .map((s) => [s.id, { x: ov[s.id].x, y: ov[s.id].y }])
+      );
+      if (Object.keys(valid).length) customPos[fid] = valid;
+    }
+    return {
+      seasonId: saved.seasonId,
+      formationId: FORMATIONS[saved.formationId] ? saved.formationId : "4-4-2",
+      team,
+      customPos,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
 export default function App() {
-  const [seasonId, setSeasonId] = useState(seasons[seasons.length - 1].id);
-  const [formationId, setFormationId] = useState("4-4-2");
-  const [team, setTeam] = useState({});
+  const [boot] = useState(loadSaved);
+  const [seasonId, setSeasonId] = useState(boot.seasonId);
+  const [formationId, setFormationId] = useState(boot.formationId);
+  const [team, setTeam] = useState(boot.team);
   const [drag, setDrag] = useState(null);
   const [filter, setFilter] = useState("ALL");
   const [query, setQuery] = useState("");
   const [toast, setToast] = useState(null);
   const [intro, setIntro] = useState(true);
   const [celebrating, setCelebrating] = useState(false);
+  const [editMode, setEditMode] = useState(false);
+  const [mode, setMode] = useState("builder"); // builder | match | hall
+  const [customPos, setCustomPos] = useState(boot.customPos); // { [formationId]: { [slotId]: { x, y } } } — ручная правка схемы
 
   const slotEls = useRef(new Map());
   const formation = FORMATIONS[formationId];
-  const slots = formation.slots;
+
+  /* слоты текущей схемы с наложенными ручными позициями */
+  const slots = useMemo(() => {
+    const ov = customPos[formationId];
+    if (!ov) return formation.slots;
+    return formation.slots.map((s) => (ov[s.id] ? { ...s, x: ov[s.id].x, y: ov[s.id].y } : s));
+  }, [formation, formationId, customPos]);
 
   const season = useMemo(
     () => seasons.find((s) => s.id === seasonId) ?? seasons[seasons.length - 1],
@@ -48,20 +104,8 @@ export default function App() {
 
   /* ---------- persistence ---------- */
   useEffect(() => {
-    try {
-      const saved = JSON.parse(localStorage.getItem(STORE_KEY) || "null");
-      if (saved?.seasonId && seasons.some((s) => s.id === saved.seasonId)) {
-        setSeasonId(saved.seasonId);
-        if (FORMATIONS[saved.formationId]) setFormationId(saved.formationId);
-        setTeam(saved.team ?? {});
-      }
-    } catch {
-      /* ignore corrupt state */
-    }
-  }, []);
-  useEffect(() => {
-    localStorage.setItem(STORE_KEY, JSON.stringify({ seasonId, formationId, team }));
-  }, [seasonId, formationId, team]);
+    localStorage.setItem(STORE_KEY, JSON.stringify({ seasonId, formationId, team, customPos }));
+  }, [seasonId, formationId, team, customPos]);
 
   /* ---------- toast helper ---------- */
   const flash = useCallback((text) => {
@@ -75,6 +119,25 @@ export default function App() {
     setFormationId(nextId);
   };
 
+  /* ---------- ручная правка схемы ---------- */
+  const moveSlot = useCallback(
+    (slotId, x, y) => {
+      const round = (v) => Math.round(v * 10) / 10;
+      setCustomPos((prev) => ({
+        ...prev,
+        [formationId]: { ...(prev[formationId] ?? {}), [slotId]: { x: round(x), y: round(y) } },
+      }));
+    },
+    [formationId]
+  );
+
+  const resetFormation = () =>
+    setCustomPos((prev) => {
+      const next = { ...prev };
+      delete next[formationId];
+      return next;
+    });
+
   /* ---------- placement ---------- */
   const removeSlot = (slotId) =>
     setTeam((prev) => {
@@ -83,7 +146,13 @@ export default function App() {
       return next;
     });
 
+  const onPitchIds = useMemo(() => new Set(Object.values(team).map((p) => p.id)), [team]);
+
   const autoPlace = (player) => {
+    if (onPitchIds.has(player.id)) {
+      flash(`${player.name} уже на поле`);
+      return;
+    }
     const empty = slots.find((s) => !team[s.id] && s.pos === player.pos);
     const slot = empty ?? slots.find((s) => !team[s.id]);
     if (!slot) {
@@ -95,8 +164,6 @@ export default function App() {
 
   const assign = (slotId, player) =>
     setTeam((prev) => ({ ...prev, [slotId]: player }));
-
-  const onPitchIds = useMemo(() => new Set(Object.values(team).map((p) => p.id)), [team]);
 
   /* ---------- drag & drop (pointer based) ---------- */
   const hitTest = (x, y) => {
@@ -110,39 +177,73 @@ export default function App() {
   };
 
   const startDrag = (player, fromSlot, e) => {
+    // состав на момент начала перетаскивания: из ростера нельзя тащить того, кто уже на поле
+    const wasOnPitch = Object.values(team).some((p) => p.id === player.id);
     const origin = { x: e.clientX, y: e.clientY };
     let active = false;
+    let hover = null;
     const move = (ev) => {
       if (!active) {
         if (Math.hypot(ev.clientX - origin.x, ev.clientY - origin.y) < DRAG_THRESHOLD) return;
         active = true;
       }
-      setDrag({ player, fromSlot, x: ev.clientX, y: ev.clientY, hover: hitTest(ev.clientX, ev.clientY) });
+      hover = hitTest(ev.clientX, ev.clientY);
+      setDrag({ player, fromSlot, x: ev.clientX, y: ev.clientY, hover });
     };
     const up = () => {
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
-      if (active) {
-        setDrag((d) => {
-          if (d?.hover) {
-            const target = d.hover;
-            setTeam((prev) => {
-              const next = { ...prev };
-              if (fromSlot) delete next[fromSlot];
-              const victim = next[target];
-              if (victim && fromSlot) next[fromSlot] = victim; // swap two pitch cards
-              next[target] = d.player;
-              return next;
-            });
-          } else if (fromSlot) {
-            removeSlot(fromSlot); // dragged off the pitch
-          }
-          return null;
+      if (!active) return;
+      setDrag(null);
+      if (hover) {
+        const target = hover;
+        // из состава нельзя положить на поле игрока, который уже там стоит
+        if (!fromSlot && wasOnPitch) {
+          flash(`${player.name} уже на поле`);
+          return;
+        }
+        setTeam((prev) => {
+          const next = { ...prev };
+          if (fromSlot) delete next[fromSlot];
+          const victim = next[target];
+          if (victim && fromSlot) next[fromSlot] = victim; // swap two pitch cards
+          next[target] = player;
+          return next;
         });
+      } else if (fromSlot) {
+        removeSlot(fromSlot); // dragged off the pitch
       }
     };
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
+  };
+
+  /* ряд состава: дубликат нельзя ни тащить, ни кликать */
+  const onRowDown = (player, fromSlot, e) => {
+    if (onPitchIds.has(player.id)) {
+      flash(`${player.name} уже на поле`);
+      return;
+    }
+    startDrag(player, fromSlot, e);
+  };
+
+  /* дозаполнение состава для матча: без дублей, с приоритетом позиции */
+  const fillTeam = () => {
+    setTeam((prev) => {
+      const used = new Set(Object.values(prev).map((p) => p.id));
+      const pool = seasons.flatMap((s) => s.players).filter((p) => !used.has(p.id));
+      const next = { ...prev };
+      const taken = () => new Set(Object.values(next).map((p) => p.id));
+      for (const s of slots) {
+        if (next[s.id]) continue;
+        const t = taken();
+        const pick =
+          pool.find((p) => p.pos === s.pos && !t.has(p.id)) ??
+          pool.find((p) => !t.has(p.id));
+        if (pick) next[s.id] = pick;
+      }
+      return next;
+    });
   };
 
   /* ---------- random XI ---------- */
@@ -175,22 +276,33 @@ export default function App() {
     setIntro(false);
   }, []);
 
-  const prevFilled = useRef(0);
+  /* празднование — только на «живом» переходе к полному составу:
+     при загрузке с сохранённым 11/11 оверлей не показываем */
+  const celebratedRef = useRef(Object.values(boot.team).length >= 11);
+  const prevFilled = useRef(Object.values(boot.team).length);
   useEffect(() => {
-    if (filled === 11 && prevFilled.current < 11) {
-      setCelebrating(true);
-      const t = window.setTimeout(() => setCelebrating(false), 3400);
+    if (filled < 11) {
+      // состав разомкнулся — разрешаем празднование при следующем полном составе
+      celebratedRef.current = false;
       prevFilled.current = filled;
-      return () => clearTimeout(t);
+      return;
+    }
+    if (mode === "builder" && !celebratedRef.current && prevFilled.current < 11) {
+      celebratedRef.current = true;
+      setCelebrating(true);
+      // cleanup не снимает таймер: снятие оверлея — явное (таймер/клик)
+      window.setTimeout(() => setCelebrating(false), 3400);
     }
     prevFilled.current = filled;
-  }, [filled]);
+  }, [filled, mode]);
 
   return (
     <div className={`app ${drag ? "is-dragging" : ""} ${intro ? "behind-intro" : ""}`}>
       {intro && <Intro onDone={finishIntro} />}
-      {celebrating && <Celebration />}
-      <header className="topbar">
+      {celebrating && <Celebration onDismiss={() => setCelebrating(false)} />}
+      {mode === "builder" && (
+        <>
+          <header className="topbar">
         <div className="brand">
           <div className="brand-stadium" title="Олд Траффорд">
             <img src={stadium} alt="Олд Траффорд" draggable={false} />
@@ -213,27 +325,65 @@ export default function App() {
               </button>
             ))}
           </div>
+          {editMode && (
+            <button
+              className="btn ghost"
+              onClick={resetFormation}
+              title="Вернуть позиции текущей схемы по умолчанию"
+            >
+              ↺ Сбросить схему
+            </button>
+          )}
+          <button
+            className={`btn ${editMode ? "primary" : "ghost"}`}
+            onClick={() => setEditMode((v) => !v)}
+            title="Перетаскивайте позиции на поле, чтобы изменить схему"
+          >
+            {editMode ? "✓ Готово" : "✏️ Правка схемы"}
+          </button>
           <button className="btn ghost" onClick={() => setTeam({})} disabled={!filled}>
             Очистить
           </button>
           <button className="btn primary" onClick={randomize}>
             🎲 Случайный состав
           </button>
+          <button
+            className="btn match-btn"
+            onClick={() => {
+              setCelebrating(false);
+              setMode("match");
+            }}
+            title="Сыграть матч твоим составом"
+          >
+            🎮 Матч
+          </button>
+          <button
+            className="btn hall-btn"
+            onClick={() => {
+              setCelebrating(false);
+              setMode("hall");
+            }}
+            title="Зал славы: все трофеи клуба"
+          >
+            🏆 Зал славы
+          </button>
         </div>
-      </header>
+          </header>
 
-      <main className="layout">
+          <main className="layout">
         <section className="pitch-wrap">
           <Pitch
             slots={slots}
             team={team}
             drag={drag}
             celebrating={celebrating}
+            editing={editMode}
             registerSlot={(id, el) => {
               if (el) slotEls.current.set(id, el);
               else slotEls.current.delete(id);
             }}
             onCardDown={startDrag}
+            onMoveSlot={moveSlot}
             onRemove={removeSlot}
             seasonLabel={season.label}
           />
@@ -257,7 +407,7 @@ export default function App() {
           setFilter={setFilter}
           query={query}
           setQuery={setQuery}
-          onRowDown={startDrag}
+          onRowDown={onRowDown}
           onRowClick={autoPlace}
           onPitch={onPitchIds}
         />
@@ -265,17 +415,32 @@ export default function App() {
 
       {drag && <DragLayer drag={drag} />}
 
-      <div className={`toast ${toast ? "show" : ""}`}>{toast}</div>
+          <footer className="legend">
+            {["GK", "DF", "MF", "FW"].map((pos) => (
+              <span key={pos}>
+                <i data-pos={pos} />
+                {POS_NAMES[pos]}
+              </span>
+            ))}
+            <em>данные: worldfootball.net · фото: hs-data.com</em>
+          </footer>
+        </>
+      )}
 
-      <footer className="legend">
-        {["GK", "DF", "MF", "FW"].map((pos) => (
-          <span key={pos}>
-            <i data-pos={pos} />
-            {POS_NAMES[pos]}
-          </span>
-        ))}
-        <em>данные: worldfootball.net · фото: hs-data.com</em>
-      </footer>
+      {mode === "hall" && (
+        <HallOfFame onExit={() => setMode("builder")} />
+      )}
+
+      {mode === "match" && (
+        <Game
+          team={team}
+          slots={slots}
+          onExit={() => setMode("builder")}
+          onFillTeam={fillTeam}
+        />
+      )}
+
+      <div className={`toast ${toast ? "show" : ""}`}>{toast}</div>
     </div>
   );
 }

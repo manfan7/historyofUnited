@@ -2,7 +2,7 @@ import { useMemo } from "react";
 
 const COLORS = ["#e8402a", "#f2b950", "#ff4fa3", "#45e0d0", "#ff9645", "#f6e7c9"];
 
-export default function Celebration() {
+export default function Celebration({ title = "СОСТАВ ГОТОВ", sub = "XI легенд собран · во славу Юнайтед", compact = false, onDismiss }) {
   const confetti = useMemo(
     () =>
       Array.from({ length: 46 }).map((_, i) => ({
@@ -17,14 +17,31 @@ export default function Celebration() {
   );
 
   return (
-    <div className="celebration" onClick={(e) => e.stopPropagation()}>
+    <div
+      className={`celebration ${compact ? "compact" : ""}`}
+      onClick={(e) => {
+        e.stopPropagation();
+        onDismiss?.();
+      }}
+      title={onDismiss ? "Нажми, чтобы продолжить" : undefined}
+    >
       <div className="cele-sun" />
       <div className="cele-beams" />
-      <h2 className="cele-title">СОСТАВ ГОТОВ</h2>
-      <p className="cele-sub">XI легенд собран · во славу Юнайтед</p>
+      <h2 className="cele-title">{title}</h2>
+      <p className="cele-sub">{sub}</p>
       <div className="cele-confetti">
         {confetti.map((c, i) => (
-          <span key={i} style={c} />
+          <span
+            key={i}
+            style={{
+              left: c.left,
+              "--s": `${c.size}px`,
+              "--c": c.color,
+              "--r": c.rot,
+              "--dur": c.dur,
+              "--del": c.delay,
+            }}
+          />
         ))}
       </div>
     </div>
